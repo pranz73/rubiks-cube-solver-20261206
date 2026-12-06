@@ -255,6 +255,26 @@ const twistFlipPrune = buildPrune(N_TWIST, twistMove, N_FLIP, flipMove, ALL_MOVE
 const cpermSlicePrune = buildPrune(N_CPERM, cpermMove, N_SLICE, sliceMove, ALL_MOVES);
 const cpermSpermPrune = buildPrune(N_CPERM, cpermMove, N_SPERM, spermMove, PHASE2_MOVES);
 const epermSpermPrune = buildPrune(N_EPERM, epermMove, N_SPERM, spermMove, PHASE2_MOVES);
+// Full-move variants for the window search heuristic (stronger than the
+// corner-permutation distance alone).
+const cpermSpermPruneAll = buildPrune(N_CPERM, cpermMove, N_SPERM, spermMove, ALL_MOVES);
+const epermSpermPruneAll = buildPrune(N_EPERM, epermMove, N_SPERM, spermMove, ALL_MOVES);
+const epermDist = ((): Uint8Array => {
+  const d = new Uint8Array(N_EPERM).fill(255);
+  d[0] = 0;
+  let frontier = [0];
+  let depth = 0;
+  while (frontier.length) {
+    const next: number[] = [];
+    for (const idx of frontier) for (let m = 0; m < 18; m++) {
+      const ni = epermMove[idx * 18 + m];
+      if (d[ni] === 255) { d[ni] = depth + 1; next.push(ni); }
+    }
+    frontier = next;
+    depth++;
+  }
+  return d;
+})();
 
 // Corner-permutation-only distance table (all moves), for window search.
 const cpermDist = ((): Uint8Array => {
@@ -312,21 +332,39 @@ function phase2Search(cp0: number, ep0: number, sp0: number, maxDepth: number, b
   if (h0 > maxDepth) return null;
   const path: number[] = [];
   let found: number[] | null = null;
+  // Transposition table for this search: a state revisited at the same or
+  // greater depth within one bound iteration cannot lead anywhere new.
+  const tt = new Map<number, number>();
   function dfs(cp: number, ep: number, sp: number, g: number, bound: number, lastFace: number): boolean {
     if (budget.left-- <= 0) return false;
     if (cp === 0 && ep === 0 && sp === 0) { found = path.slice(); return true; }
     if (g + phase2Heuristic(cp, ep, sp) > bound) return false;
+    const tk = (cp * N_EPERM + ep) * N_SPERM + sp;
+    const prevG = tt.get(tk);
+    if (prevG !== undefined && prevG <= g) return false;
+    tt.set(tk, g);
+    // Order children by their heuristic so a finish inside the bound is
+    // found early; ties keep the canonical move order (deterministic).
+    const kids: { m: number; cp: number; ep: number; sp: number; h: number }[] = [];
     for (const m of PHASE2_MOVES) {
       const face = (m / 3) | 0;
       if (!moveAllowed(face, lastFace)) continue;
-      path.push(m);
-      if (dfs(cpermMove[cp * 18 + m], epermMove[ep * 18 + m], spermMove[sp * 18 + m], g + 1, bound, face)) return true;
+      const ncp = cpermMove[cp * 18 + m], nep = epermMove[ep * 18 + m], nsp = spermMove[sp * 18 + m];
+      const nh = phase2Heuristic(ncp, nep, nsp);
+      if (g + 1 + nh > bound) continue;
+      kids.push({ m, cp: ncp, ep: nep, sp: nsp, h: nh });
+    }
+    kids.sort((a, b) => a.h - b.h || a.m - b.m);
+    for (const k of kids) {
+      path.push(k.m);
+      if (dfs(k.cp, k.ep, k.sp, g + 1, bound, (k.m / 3) | 0)) return true;
       path.pop();
       if (budget.left <= 0) return false;
     }
     return false;
   }
   for (let bound = h0; bound <= maxDepth; bound++) {
+    tt.clear();
     if (dfs(cp0, ep0, sp0, 0, bound, -1)) {
       if (found) phase2Cache.set(key, { dist: found.length, exact: true, moves: found });
       return found;
@@ -381,7 +419,7 @@ function solveVariant(cubie: Cubie, budget: Budget): number[] | null {
     }
   }
 
-  for (let d1 = h1; d1 <= 12; d1++) {
+  for (let d1 = h1; d1 <= 13; d1++) {
     if (best && d1 >= best.length) break;
     const leaves: Leaf[] = [];
     collect(tw0, fl0, sl0, 0, d1, -1, leaves);
@@ -394,7 +432,7 @@ function solveVariant(cubie: Cubie, budget: Budget): number[] | null {
       if (sol2) {
         const total = leaf.moves.concat(sol2);
         if (!best || total.length < best.length) best = total;
-        if (best.length <= 15) return best;
+        if (best.length <= 14) return best;
       }
     }
     if (budget.left <= 0) break;
@@ -533,14 +571,20 @@ function simplifyMoves(moves: number[]): number[] {
 // ---------- window re-optimisation ----------
 // Try to replace each window of the incumbent solution by a strictly
 // shorter move sequence with the same effect, found by IDA*.
-function windowHeuristic(tw: number, fl: number, sl: number, cp: number): number {
+function windowHeuristic(tw: number, fl: number, sl: number, cp: number, ep: number, sp: number): number {
   let h = phase1Heuristic(tw, fl, sl);
-  const c = cpermDist[cp];
-  return c > h ? c : h;
+  const a = cpermSpermPruneAll[cp * N_SPERM + sp];
+  if (a > h) h = a;
+  const b = epermSpermPruneAll[ep * N_SPERM + sp];
+  if (b > h) h = b;
+  const c = cpermSlicePrune[cp * N_SLICE + sl];
+  if (c > h) h = c;
+  return h;
 }
 
 function windowSolve(x: Cubie, maxLen: number, budget: Budget): number[] | null {
   const tw0 = getTwist(x), fl0 = getFlip(x), sl0 = getSlice(x), cp0 = getCornerPerm(x);
+  const ep0 = getEdgePerm(x), sp0 = getSlicePerm(x);
   const ep: number[] = x.ep.slice();
   const path: number[] = [];
   let found: number[] | null = null;
@@ -549,19 +593,20 @@ function windowSolve(x: Cubie, maxLen: number, budget: Budget): number[] | null 
     for (let i = 0; i < 12; i++) if (ep[i] !== i) return false;
     return true;
   }
-  function dfs(tw: number, fl: number, sl: number, cp: number, g: number, bound: number, lastFace: number): boolean {
+  function dfs(tw: number, fl: number, sl: number, cp: number, epc: number, spc: number, g: number, bound: number, lastFace: number): boolean {
     if (budget.left-- <= 0) return false;
     if (isGoal(tw, fl, sl, cp)) { found = path.slice(); return true; }
-    if (g + windowHeuristic(tw, fl, sl, cp) > bound) return false;
-    const kids: { m: number; tw: number; fl: number; sl: number; cp: number; h: number }[] = [];
+    if (g + windowHeuristic(tw, fl, sl, cp, epc, spc) > bound) return false;
+    const kids: { m: number; tw: number; fl: number; sl: number; cp: number; ep: number; sp: number; h: number }[] = [];
     for (let m = 0; m < 18; m++) {
       const face = (m / 3) | 0;
       if (!moveAllowed(face, lastFace)) continue;
       const ntw = twistMove[tw * 18 + m], nfl = flipMove[fl * 18 + m];
       const nsl = sliceMove[sl * 18 + m], ncp = cpermMove[cp * 18 + m];
-      const nh = windowHeuristic(ntw, nfl, nsl, ncp);
+      const nep = epermMove[epc * 18 + m], nsp = spermMove[spc * 18 + m];
+      const nh = windowHeuristic(ntw, nfl, nsl, ncp, nep, nsp);
       if (g + 1 + nh > bound) continue;
-      kids.push({ m, tw: ntw, fl: nfl, sl: nsl, cp: ncp, h: nh });
+      kids.push({ m, tw: ntw, fl: nfl, sl: nsl, cp: ncp, ep: nep, sp: nsp, h: nh });
     }
     kids.sort((a, b) => a.h - b.h || a.m - b.m);
     for (const k of kids) {
@@ -573,7 +618,7 @@ function windowSolve(x: Cubie, maxLen: number, budget: Budget): number[] | null 
         for (let i = 0; i < 12; i++) ep[i] = cur[perm[i]];
       }
       path.push(k.m);
-      const ok = dfs(k.tw, k.fl, k.sl, k.cp, g + 1, bound, (k.m / 3) | 0);
+      const ok = dfs(k.tw, k.fl, k.sl, k.cp, k.ep, k.sp, g + 1, bound, (k.m / 3) | 0);
       path.pop();
       for (let i = 0; i < 12; i++) ep[i] = saved[i];
       if (ok) return true;
@@ -581,9 +626,9 @@ function windowSolve(x: Cubie, maxLen: number, budget: Budget): number[] | null 
     }
     return false;
   }
-  const h0 = windowHeuristic(tw0, fl0, sl0, cp0);
+  const h0 = windowHeuristic(tw0, fl0, sl0, cp0, ep0, sp0);
   for (let bound = h0; bound <= maxLen; bound++) {
-    if (dfs(tw0, fl0, sl0, cp0, 0, bound, -1)) return found;
+    if (dfs(tw0, fl0, sl0, cp0, ep0, sp0, 0, bound, -1)) return found;
     if (budget.left <= 0) return null;
   }
   return null;
@@ -597,14 +642,14 @@ function windowOptimize(cubie: Cubie, solIn: number[], budget: Budget): number[]
     // Prefix states.
     const states: Cubie[] = [cubie];
     for (const m of sol) states.push(applyMove(states[states.length - 1], m));
-    outer: for (const wsize of [12, 11, 10, 9, 8, 7]) {
+    outer: for (const wsize of [14, 13, 12, 11, 10, 9, 8, 7, 6]) {
       for (let i = 0; i + wsize <= sol.length; i++) {
         if (budget.left <= 0) break outer;
         const a = states[i], b = states[i + wsize];
         const x = composeCubie(invertCubie(b), a);
-        const wb: Budget = { left: Math.min(budget.left, 400_000) };
+        const wb: Budget = { left: Math.min(budget.left, 1_500_000) };
         const repl = windowSolve(x, wsize - 1, wb);
-        budget.left -= Math.min(budget.left, 400_000) - Math.max(0, wb.left);
+        budget.left -= Math.min(budget.left, 1_500_000) - Math.max(0, wb.left);
         if (repl && repl.length < wsize) {
           sol = simplifyMoves(sol.slice(0, i).concat(repl, sol.slice(i + wsize)));
           improved = true;
@@ -638,7 +683,7 @@ function searchClass(cubie: Cubie, axisRot: number, inv: boolean, best: { moves:
   const tw0 = getTwist(cubie), fl0 = getFlip(cubie), sl0 = getSlice(cubie);
   const h1 = phase1Heuristic(tw0, fl0, sl0);
   const path: number[] = [];
-  const MAX_D1 = 14;
+  const MAX_D1 = 16;
 
   type SpinEval = { cp: number; ep: number; sp: number; h2: number; spin: number };
   type Leaf = { moves: number[]; spins: SpinEval[]; key: number };
@@ -658,46 +703,18 @@ function searchClass(cubie: Cubie, axisRot: number, inv: boolean, best: { moves:
       if (g + h2 < key) key = g + h2;
     }
     leaves.push({ moves: path.slice(), spins, key });
-  }
-
-  function collect(tw: number, fl: number, sl: number, cp: number, g: number, d1: number, lastFace: number, leaves: Leaf[], cap: Budget): void {
-    if (budget.left-- <= 0) return;
-    if (cap.left-- <= 0) return;
-    if (g === d1) {
-      if (tw === 0 && fl === 0 && sl === 0) makeLeaf(g, leaves);
-      return;
-    }
-    const h = phase1Heuristic(tw, fl, sl);
-    if (g + h > d1) return;
-    if (g + h >= best.moves.length) return;
-    if (g + cpermSlicePrune[cp * N_SLICE + sl] >= best.moves.length) return;
-    for (let m = 0; m < 18; m++) {
-      const face = (m / 3) | 0;
-      if (!moveAllowed(face, lastFace)) continue;
-      path.push(m);
-      collect(twistMove[tw * 18 + m], flipMove[fl * 18 + m], sliceMove[sl * 18 + m], cpermMove[cp * 18 + m], g + 1, d1, face, leaves, cap);
-      path.pop();
-      if (budget.left <= 0) return;
-    }
-  }
-
-  for (let d1 = h1; d1 <= MAX_D1; d1++) {
-    if (budget.left <= 0 || best.moves.length <= 15) return;
-    if (d1 >= best.moves.length) return;
-    const leaves: Leaf[] = [];
-    const cap: Budget = { left: Math.max(150_000, Math.floor(budget.left / 3)) };
-    collect(tw0, fl0, sl0, getCornerPerm(cubie), 0, d1, -1, leaves, cap);
-    leaves.sort((a, b) => a.key - b.key);
-    for (const leaf of leaves) {
-      if (budget.left <= 0) return;
-      if (leaf.key >= best.moves.length) break;
-      const spins = leaf.spins.slice().sort((a, b) => a.h2 - b.h2);
-      for (const sp of spins) {
-        if (budget.left <= 0) return;
-        if (d1 + sp.h2 >= best.moves.length) break;
-        const sol2 = phase2Search(sp.cp, sp.ep, sp.sp, best.moves.length - 1 - d1, budget);
+    // Streaming evaluation: a promising leaf gets an immediate bounded
+    // phase-2 attempt. Dropping `best` early prunes the remaining
+    // enumeration far harder than evaluating only after collection.
+    if (key < best.moves.length && budget.left > 0) {
+      const sorted = spins.slice().sort((a, b) => a.h2 - b.h2);
+      for (const sp of sorted) {
+        if (g + sp.h2 >= best.moves.length) break;
+        const sub: Budget = { left: Math.min(budget.left, 15_000) };
+        const sol2 = phase2Search(sp.cp, sp.ep, sp.sp, best.moves.length - 1 - g, sub);
+        budget.left -= Math.min(budget.left, 15_000) - Math.max(0, sub.left);
         if (!sol2) continue;
-        let total = leaf.moves.concat(sp.spin === 0 ? sol2 : conjugateMoves(sol2, sp.spin));
+        let total = path.concat(sp.spin === 0 ? sol2 : conjugateMoves(sol2, sp.spin));
         if (inv) total = invertMoves(total);
         if (axisRot !== 0) total = conjugateMoves(total, axisRot);
         total = simplifyMoves(total);
@@ -706,7 +723,81 @@ function searchClass(cubie: Cubie, axisRot: number, inv: boolean, best: { moves:
           for (const m of total) chk = applyMove(chk, m);
           if (isSolved(chk)) best.moves = total;
         }
-        if (best.moves.length <= 15) return;
+        break;
+      }
+    }
+  }
+
+  function collect(tw: number, fl: number, sl: number, cp: number, g: number, d1: number, lastFace: number, leaves: Leaf[], cap: Budget, seen: Map<number, number>): void {
+    if (budget.left-- <= 0) return;
+    if (cap.left-- <= 0) return;
+    // Every G1 node at depth <= d1 is a leaf. Near the depth limit we also
+    // expand G1 nodes: near-optimal solutions sometimes dip out of G1 for
+    // a move or two and come back, which a strict first-entry split misses.
+    // Leaves sharing the same phase-2 coordinates keep only their shortest
+    // phase-1 prefix.
+    if (tw === 0 && fl === 0 && sl === 0) {
+      if (g > 0) {
+        const before = leaves.length;
+        makeLeaf(g, leaves);
+        if (leaves.length > before) {
+          const s0 = leaves[leaves.length - 1].spins[0];
+          const k = (s0.cp * N_EPERM + s0.ep) * N_SPERM + s0.sp;
+          const prev = seen.get(k);
+          if (prev !== undefined && prev <= g) leaves.pop();
+          else seen.set(k, g);
+        }
+      }
+      if (g < d1 - 2) return;
+    }
+    if (g >= d1) return;
+    const h = phase1Heuristic(tw, fl, sl);
+    if (g + h > d1) return;
+    if (g + h >= best.moves.length) return;
+    if (g + cpermSlicePrune[cp * N_SLICE + sl] >= best.moves.length) return;
+    for (let m = 0; m < 18; m++) {
+      const face = (m / 3) | 0;
+      if (!moveAllowed(face, lastFace)) continue;
+      path.push(m);
+      collect(twistMove[tw * 18 + m], flipMove[fl * 18 + m], sliceMove[sl * 18 + m], cpermMove[cp * 18 + m], g + 1, d1, face, leaves, cap, seen);
+      path.pop();
+      if (budget.left <= 0) return;
+    }
+  }
+
+  for (let d1 = h1; d1 <= MAX_D1; d1++) {
+    if (budget.left <= 0 || best.moves.length <= 14) return;
+    if (d1 >= best.moves.length) return;
+    const leaves: Leaf[] = [];
+    const cap: Budget = { left: Math.max(250_000, Math.floor(budget.left * 0.75)) };
+    collect(tw0, fl0, sl0, getCornerPerm(cubie), 0, d1, -1, leaves, cap, new Map());
+    leaves.sort((a, b) => a.key - b.key);
+    // Two passes over the leaves: a cheap pass so every promising leaf gets
+    // a bounded phase-2 attempt, then a deep pass for the survivors. This
+    // stops one hard leaf from starving the rest of the class budget.
+    for (const leafCap of [60_000, 1_200_000]) {
+      for (const leaf of leaves) {
+        if (budget.left <= 0) return;
+        if (leaf.key >= best.moves.length) break;
+        const spins = leaf.spins.slice().sort((a, b) => a.h2 - b.h2);
+        for (const sp of spins) {
+          if (budget.left <= 0) return;
+          if (leaf.moves.length + sp.h2 >= best.moves.length) break;
+          const sub: Budget = { left: Math.min(budget.left, leafCap) };
+          const sol2 = phase2Search(sp.cp, sp.ep, sp.sp, best.moves.length - 1 - leaf.moves.length, sub);
+          budget.left -= Math.min(budget.left, leafCap) - Math.max(0, sub.left);
+          if (!sol2) continue;
+          let total = leaf.moves.concat(sp.spin === 0 ? sol2 : conjugateMoves(sol2, sp.spin));
+          if (inv) total = invertMoves(total);
+          if (axisRot !== 0) total = conjugateMoves(total, axisRot);
+          total = simplifyMoves(total);
+          if (total.length < best.moves.length) {
+            let chk = original;
+            for (const m of total) chk = applyMove(chk, m);
+            if (isSolved(chk)) best.moves = total;
+          }
+          if (best.moves.length <= 14) return;
+        }
       }
     }
   }
@@ -731,10 +822,15 @@ function solveCube(cubie: Cubie, nodeBudget: number): number[] {
     classes.push({ cube: rc, axisRot, inv: false });
     classes.push({ cube: invertCubie(rc), axisRot, inv: true });
   }
+  // Most promising classes first (lowest phase-1 lower bound), so the
+  // budget concentrates where a shorter total is most likely.
+  classes.sort((a, b) =>
+    phase1Heuristic(getTwist(a.cube), getFlip(a.cube), getSlice(a.cube)) -
+    phase1Heuristic(getTwist(b.cube), getFlip(b.cube), getSlice(b.cube)));
   for (let ci = 0; ci < classes.length; ci++) {
     const cls = classes[ci];
-    if (budget.left <= 0 || best.length <= 15) break;
-    const share = Math.floor(budget.left * 0.85 / (classes.length - ci));
+    if (budget.left <= 0 || best.length <= 14) break;
+    const share = Math.floor(budget.left * 0.92 / (classes.length - ci));
     const classBudget: Budget = { left: share };
     budget.left -= share;
     const bestRef = { moves: best };
@@ -767,9 +863,12 @@ function improveCube(cubie: Cubie, incumbent: number[], nodeBudget: number): num
     classes.push({ cube: rc, axisRot, inv: false });
     classes.push({ cube: invertCubie(rc), axisRot, inv: true });
   }
+  classes.sort((a, b) =>
+    phase1Heuristic(getTwist(a.cube), getFlip(a.cube), getSlice(a.cube)) -
+    phase1Heuristic(getTwist(b.cube), getFlip(b.cube), getSlice(b.cube)));
   for (let ci = 0; ci < classes.length; ci++) {
-    if (budget.left <= 0 || bestRef.moves.length <= 15) break;
-    const share = Math.floor(budget.left * 0.85 / (classes.length - ci));
+    if (budget.left <= 0 || bestRef.moves.length <= 14) break;
+    const share = Math.floor(budget.left * 0.92 / (classes.length - ci));
     const classBudget: Budget = { left: share };
     budget.left -= share;
     searchClass(classes[ci].cube, classes[ci].axisRot, classes[ci].inv, bestRef, cubie, classBudget);
@@ -783,9 +882,9 @@ function improveCube(cubie: Cubie, incumbent: number[], nodeBudget: number): num
 const MOVE_NAMES = ['U', "U2", "U'", 'R', 'R2', "R'", 'F', 'F2', "F'", 'D', 'D2', "D'", 'L', 'L2', "L'", 'B', 'B2', "B'"];
 
 // Total node budget for the whole set, calibrated so table generation plus
-// search stays well inside the 60 s wall on one CPU (see README).
-const TOTAL_NODES = 100_000_000;
-const PASS_A_NODES = 8_000_000;
+// search stays inside the 60 s wall on one CPU with margin (see README).
+const TOTAL_NODES = 240_000_000;
+const PASS_A_NODES = 10_000_000;
 
 function main(): void {
   const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -797,20 +896,21 @@ function main(): void {
   const solutions: number[][] = cubes.map((c) => solveCube(c, PASS_A_NODES));
 
   // Pass B: distribute the remaining budget by need (longer = more), in
-  // rounds; a cube that stops improving is settled and leaves the pool.
+  // rounds. A cube settles only after two consecutive non-improving rounds,
+  // and shares grow with its distance above the 14-move floor.
   let remaining = TOTAL_NODES - PASS_A_NODES * cubes.length;
-  const settled = new Array(cubes.length).fill(false);
+  const strikes = new Array(cubes.length).fill(0);
   while (remaining > 0) {
-    let worst = -1, worstLen = 15;
+    let worst = -1, worstLen = 14;
     for (let i = 0; i < cubes.length; i++) {
-      if (!settled[i] && solutions[i].length > worstLen) { worstLen = solutions[i].length; worst = i; }
+      if (strikes[i] < 2 && solutions[i].length > worstLen) { worstLen = solutions[i].length; worst = i; }
     }
     if (worst < 0) break;
-    const share = Math.min(remaining, 12_000_000);
+    const share = Math.min(remaining, 8_000_000 + (worstLen - 14) * 4_000_000);
     const improved = improveCube(cubes[worst], solutions[worst], share);
     remaining -= share;
-    if (improved.length < solutions[worst].length) solutions[worst] = improved;
-    else settled[worst] = true;
+    if (improved.length < solutions[worst].length) { solutions[worst] = improved; strikes[worst] = 0; }
+    else strikes[worst]++;
   }
 
   for (let i = 0; i < ids.length; i++) {
